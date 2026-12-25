@@ -5,9 +5,10 @@
    - 한컴오피스 한글 2022: HwpAppModule.dll, HwpCtrl.ocx
    - 한컴오피스 한글 2024: HwpAppModule.dll
 2. 교육·공공기관용 한글 HWP -> HWPX 강제 저장 해제 패치
-   - 한컴오피스 한글 2018 / 2020 / 2022 / 2024 (.NET 기반 빌드): Hwp.exe
-   - Hwp.HwpFrame / Hwp.HwpEditorFrame::ConvertToHwpxPath(ref string, ref string)
-     메서드 본문을 3바이트 Tiny IL(return false)로 교체 + PE CheckSum 갱신
+   - 한컴오피스 한글 2018 / 2020 / 2022 / 2024: HncOfficeEngine.dll (또는 HncOfficeEngine*.dll)
+   - Hwp.exe 본체는 BitSentry(A3Dll32.dll) 무결성(Authenticode 서명) 검사를 받으므로 수정하지 않고,
+     네이티브 에디션 판정 export 함수 2곳(IsGovernmentProduct / IsEducationProduct)의
+     선두 3바이트를 `33 C0 C3` (xor eax, eax; ret)으로 패치 + PE CheckSum 갱신
 """
 
 import argparse
@@ -30,16 +31,26 @@ DEFAULT_BIN_DIRS = (
 )
 
 PDF_TARGET_FILES = ("HwpAppModule.dll", "HwpCtrl.ocx")
-HWP_SAVE_TARGET_FILE = "Hwp.exe"
 
-# Hwp.exe 강제 HWPX 전환 해제 대상 메타데이터 상수
-HWPX_TARGET_NAMESPACE = "Hwp"
-HWPX_KNOWN_TYPES = ("HwpFrame", "HwpEditorFrame")
-HWPX_TARGET_METHOD = "ConvertToHwpxPath"
-HWPX_TARGET_SIG = b"\x20\x02\x02\x10\x0e\x10\x0e"  # instance bool (ref string, ref string)
-HWPX_PATCH_BYTES = b"\x0a\x16\x2a"  # Tiny IL header (code_size=2) + ldc.i4.0 + ret
-HWPX_EDITION_METHODS = ("IsGovernmentProduct", "IsEducationProduct")
-HWPX_UNIQUE_PATH_METHOD = "GetUniqueHwpxPath"
+# HncOfficeEngine*.dll 에디션 판정 export 패치 상수
+HWP_SAVE_ENGINE_PREFIX = "hncofficeengine"
+ENGINE_TARGET_EXPORTS = (
+    (
+        "IsGovernmentProduct",
+        (
+            "?IsGovernmentProduct@HncCertification@HncOfficeUtil@@QAEHXZ",  # x86
+            "?IsGovernmentProduct@HncCertification@HncOfficeUtil@@QEAAHXZ",  # x64
+        ),
+    ),
+    (
+        "IsEducationProduct",
+        (
+            "?IsEducationProduct@HncCertification@HncOfficeUtil@@QAEHXZ",  # x86
+            "?IsEducationProduct@HncCertification@HncOfficeUtil@@QEAAHXZ",  # x64
+        ),
+    ),
+)
+ENGINE_PATCH_BYTES = b"\x33\xc0\xc3"  # xor eax, eax; ret (return 0 / FALSE)
 
 # 패턴 1: 한글 2022 (비인라인 wcscmp 호출)
 #   68 <va>               push offset L"Hancom PDF"
@@ -146,6 +157,10 @@ def calc_pe_checksum(data: bytes, checksum_off: int) -> int:
     return (total + length) & 0xFFFFFFFF
 
 
+def _fmt_bytes(raw: bytes) -> str:
+    return " ".join(f"{b:02X}" for b in raw)
+
+
 # ---------------------------------------------------------------------------
 # 1. PDF 변환 시 그림 고화질 유지 패치 (HwpAppModule.dll / HwpCtrl.ocx)
 # ---------------------------------------------------------------------------
@@ -221,366 +236,120 @@ def patch_file(path: str, out_path: str = None, make_backup: bool = True) -> boo
 
 
 # ---------------------------------------------------------------------------
-# 2. HWP -> HWPX 강제 저장 해제 패치 (Hwp.exe, ECMA-335 IL)
+# 2. HWP -> HWPX 강제 저장 해제 패치 (HncOfficeEngine*.dll, Native Export)
 # ---------------------------------------------------------------------------
-def _read_metadata_string(data: bytes, strings_off: int, idx: int) -> str:
-    start = strings_off + idx
-    if start < strings_off or start >= len(data):
-        raise ValueError("메타데이터 #Strings 인덱스가 범위를 벗어났습니다.")
-    end = data.find(b"\x00", start)
-    if end < 0:
-        raise ValueError("메타데이터 문자열 종단 문자를 찾지 못했습니다.")
-    return data[start:end].decode("utf-8", errors="replace")
+def discover_engine_files(bin_dir: str):
+    """HncOfficeEngine.dll을 우선 찾고, 없으면 HncOfficeEngine*.dll(백업/리소스 제외)을 반환합니다."""
+    default_path = os.path.join(bin_dir, "HncOfficeEngine.dll")
+    if os.path.isfile(default_path):
+        return [default_path]
+    if not os.path.isdir(bin_dir):
+        return []
+    found = []
+    for name in sorted(os.listdir(bin_dir)):
+        low = name.lower()
+        if not low.startswith(HWP_SAVE_ENGINE_PREFIX) or not low.endswith(".dll"):
+            continue
+        if low.endswith(".resources.dll") or low.endswith(".bak"):
+            continue
+        full = os.path.join(bin_dir, name)
+        if os.path.isfile(full):
+            found.append(full)
+    return found
 
 
-def _read_metadata_blob(data: bytes, blob_off: int, idx: int) -> bytes:
-    at = blob_off + idx
-    if at < blob_off or at >= len(data):
-        raise ValueError("메타데이터 #Blob 인덱스가 범위를 벗어났습니다.")
-    b0 = data[at]
-    if (b0 & 0x80) == 0:
-        length, hdr = b0, 1
-    elif (b0 & 0xC0) == 0x80:
-        if at + 2 > len(data):
-            raise ValueError("메타데이터 #Blob 길이가 손상되었습니다.")
-        length, hdr = ((b0 & 0x3F) << 8) | data[at + 1], 2
-    else:
-        if at + 4 > len(data):
-            raise ValueError("메타데이터 #Blob 길이가 손상되었습니다.")
-        length = ((b0 & 0x1F) << 24) | (data[at + 1] << 16) | (data[at + 2] << 8) | data[at + 3]
-        hdr = 4
-    start = at + hdr
-    if start + length > len(data):
-        raise ValueError("메타데이터 #Blob 데이터가 파일 범위를 벗어났습니다.")
-    return data[start : start + length]
-
-
-def _extract_method_body_range(data: bytes, body_off: int):
-    """ECMA-335 메서드 헤더에서 (total_size, code_start, code_size)를 반환합니다."""
-    if body_off < 0 or body_off >= len(data):
-        raise ValueError("메서드 본문 오프셋이 범위를 벗어났습니다.")
-    b0 = data[body_off]
-    fmt = b0 & 0x03
-    if fmt == 0x02:
-        code_size = b0 >> 2
-        code_start = body_off + 1
-        total_size = 1 + code_size
-    elif fmt == 0x03:
-        if body_off + 12 > len(data):
-            raise ValueError("Fat 메서드 헤더가 손상되었습니다.")
-        hdr_size = (data[body_off + 1] >> 4) * 4
-        code_size = struct.unpack_from("<I", data, body_off + 4)[0]
-        code_start = body_off + hdr_size
-        total_size = hdr_size + code_size
-    else:
-        raise ValueError(f"알 수 없는 IL 메서드 헤더 형식입니다 (0x{b0:02X}).")
-    if code_size > 64 * 1024 or body_off + total_size > len(data):
-        raise ValueError("메서드 본문 크기가 유효 범위를 벗어났습니다.")
-    return total_size, code_start, code_size
-
-
-def _matches_hwpx_semantics(calls) -> bool:
-    """에디션 판정(IsGovernmentProduct/IsEducationProduct)이 GetUniqueHwpxPath보다 먼저 호출되는지 확인합니다."""
-    edition_idx = -1
-    unique_idx = -1
-    for i, name in enumerate(calls):
-        if edition_idx < 0 and name in HWPX_EDITION_METHODS:
-            edition_idx = i
-        if name == HWPX_UNIQUE_PATH_METHOD:
-            unique_idx = i
-            break
-    return edition_idx >= 0 and unique_idx > edition_idx
-
-
-def find_hwpx_patch_site(data: bytes):
+def find_engine_export_sites(data: bytes):
     """
-    Hwp.exe에서 ConvertToHwpxPath 메서드를 탐색하고 패치 가능 여부를 검사합니다.
+    HncOfficeEngine*.dll의 Export Table에서 IsGovernmentProduct / IsEducationProduct 함수를 찾습니다.
     반환 dict:
-      - status: "ready" | "already_patched" | "native" | "not_found"
-      - checksum_off, token, type_name, rva, body_off, other_callers
+      - status: "ready" | "already_patched" | "not_found"
+      - checksum_off: int
+      - sites: list[{"label", "name", "rva", "off", "orig_bytes", "patched"}]
     """
     _, checksum_off, sections, _, dd_off, dd_count = _parse_pe_headers(data, allow_pe64=True)
 
-    # DataDirectory[14] = CLR Runtime Header
-    if dd_count <= 14 or dd_off + 15 * 8 > len(data):
-        return {"status": "native", "checksum_off": checksum_off}
-    clr_rva, clr_sz = struct.unpack_from("<II", data, dd_off + 14 * 8)
-    if clr_rva == 0 or clr_sz < 0x48:
-        return {"status": "native", "checksum_off": checksum_off}
+    # DataDirectory[0] = Export Directory
+    if dd_count < 1 or dd_off + 8 > len(data):
+        return {"status": "not_found", "checksum_off": checksum_off, "sites": []}
+    exp_rva, exp_sz = struct.unpack_from("<II", data, dd_off)
+    if exp_rva == 0 or exp_sz < 40:
+        return {"status": "not_found", "checksum_off": checksum_off, "sites": []}
 
-    clr_off = rva_to_offset(clr_rva, sections)
-    if clr_off < 0 or clr_off + 0x48 > len(data):
-        raise ValueError("CLR 헤더 오프셋이 유효하지 않습니다.")
+    exp_off = rva_to_offset(exp_rva, sections)
+    if exp_off < 0 or exp_off + 40 > len(data):
+        raise ValueError("PE Export Directory 오프셋이 유효하지 않습니다.")
 
-    meta_rva, _ = struct.unpack_from("<II", data, clr_off + 8)
-    cor_flags = struct.unpack_from("<I", data, clr_off + 16)[0]
-    sn_rva, sn_sz = struct.unpack_from("<II", data, clr_off + 32)
-    if (cor_flags & 0x08) != 0 or sn_sz > 0:
-        raise ValueError(
-            f"Strong Name 서명이 적용된 어셈블리입니다 (flags=0x{cor_flags:X}, sn_rva=0x{sn_rva:X}, sn_sz={sn_sz}). "
-            "직접 패치 시 실행이 거부될 수 있어 중단합니다."
-        )
+    num_funcs, num_names, funcs_rva, names_rva, ords_rva = struct.unpack_from("<IIIII", data, exp_off + 20)
+    funcs_off = rva_to_offset(funcs_rva, sections)
+    names_off = rva_to_offset(names_rva, sections)
+    ords_off = rva_to_offset(ords_rva, sections)
+    if funcs_off < 0 or names_off < 0 or ords_off < 0:
+        raise ValueError("PE Export 테이블 오프셋이 유효하지 않습니다.")
 
-    meta_off = rva_to_offset(meta_rva, sections)
-    if meta_off < 0 or data[meta_off : meta_off + 4] != b"BSJB":
-        raise ValueError("ECMA-335 메타데이터(BSJB) 시그니처를 찾지 못했습니다.")
+    name_map = {}
+    for label, decorated_names in ENGINE_TARGET_EXPORTS:
+        for dname in decorated_names:
+            name_map[dname] = label
 
-    ver_len = struct.unpack_from("<I", data, meta_off + 12)[0]
-    cursor = meta_off + 16 + ver_len
-    num_streams = struct.unpack_from("<H", data, cursor + 2)[0]
-    cursor += 4
-
-    streams = {}
-    for _ in range(num_streams):
-        soff, ssz = struct.unpack_from("<II", data, cursor)
-        cursor += 8
-        end = data.find(b"\x00", cursor)
-        if end < 0:
-            raise ValueError("메타데이터 스트림 헤더가 손상되었습니다.")
-        sname = data[cursor:end].decode("ascii", errors="replace")
-        cursor = end + (((4 - ((end - cursor) % 4)) % 4) or 4)
-        streams[sname] = (meta_off + soff, ssz)
-
-    if "#-" in streams:
-        raise ValueError("비압축 메타데이터 스트림(#-)은 지원하지 않습니다.")
-    for req in ("#~", "#Strings", "#Blob"):
-        if req not in streams:
-            raise ValueError(f"필수 메타데이터 스트림({req})이 없습니다.")
-
-    tables_off = streams["#~"][0]
-    strings_off = streams["#Strings"][0]
-    blob_off = streams["#Blob"][0]
-
-    heap_sizes = data[tables_off + 6]
-    valid_mask = struct.unpack_from("<Q", data, tables_off + 8)[0]
-    rows = [0] * 64
-    row_cursor = tables_off + 24
-    for t in range(64):
-        if (valid_mask >> t) & 1:
-            rows[t] = struct.unpack_from("<I", data, row_cursor)[0]
-            row_cursor += 4
-    if heap_sizes & 0x40:
-        row_cursor += 4
-
-    # 테이블 상수 (ECMA-335 II.22)
-    T_MODULE, T_TYPEREF, T_TYPEDEF, T_FIELDPTR, T_FIELD = 0x00, 0x01, 0x02, 0x03, 0x04
-    T_METHODPTR, T_METHODDEF, T_PARAMPTR, T_PARAM, T_INTERFACEIMPL = 0x05, 0x06, 0x07, 0x08, 0x09
-    T_MEMBERREF, T_MODULEREF, T_TYPESPEC, T_ASSEMBLYREF = 0x0A, 0x1A, 0x1B, 0x23
-
-    if rows[T_FIELDPTR] != 0 or rows[T_METHODPTR] != 0:
-        raise ValueError("간접 메타데이터 테이블(FieldPtr/MethodPtr)은 지원하지 않습니다.")
-
-    str_sz = 4 if (heap_sizes & 0x01) else 2
-    guid_sz = 4 if (heap_sizes & 0x02) else 2
-    blob_sz = 4 if (heap_sizes & 0x04) else 2
-
-    def simple(t):
-        return 4 if rows[t] >= 0x10000 else 2
-
-    def coded(bits, *ts):
-        return 4 if max(rows[t] for t in ts) >= (1 << (16 - bits)) else 2
-
-    def read_idx(off, sz):
-        return struct.unpack_from("<I" if sz == 4 else "<H", data, off)[0]
-
-    field_idx_sz = simple(T_FIELD)
-    method_idx_sz = simple(T_METHODDEF)
-    param_idx_sz = simple(T_PARAM)
-    typedef_or_ref_sz = coded(2, T_TYPEDEF, T_TYPEREF, T_TYPESPEC)
-    memberref_parent_sz = coded(3, T_TYPEDEF, T_TYPEREF, T_MODULEREF, T_METHODDEF, T_TYPESPEC)
-
-    row_sizes = {
-        T_MODULE: 2 + str_sz + 3 * guid_sz,
-        T_TYPEREF: coded(2, T_MODULE, T_MODULEREF, T_ASSEMBLYREF, T_TYPEREF) + 2 * str_sz,
-        T_TYPEDEF: 4 + 2 * str_sz + typedef_or_ref_sz + field_idx_sz + method_idx_sz,
-        T_FIELD: 2 + str_sz + blob_sz,
-        T_METHODDEF: 4 + 2 + 2 + str_sz + blob_sz + param_idx_sz,
-        T_PARAMPTR: param_idx_sz,
-        T_PARAM: 2 + 2 + str_sz,
-        T_INTERFACEIMPL: simple(T_TYPEDEF) + typedef_or_ref_sz,
-        T_MEMBERREF: memberref_parent_sz + str_sz + blob_sz,
-    }
-
-    table_offs = {}
-    pos = row_cursor
-    for t in (
-        T_MODULE,
-        T_TYPEREF,
-        T_TYPEDEF,
-        T_FIELDPTR,
-        T_FIELD,
-        T_METHODPTR,
-        T_METHODDEF,
-        T_PARAMPTR,
-        T_PARAM,
-        T_INTERFACEIMPL,
-        T_MEMBERREF,
-    ):
-        table_offs[t] = pos
-        if t in row_sizes:
-            pos += rows[t] * row_sizes[t]
-
-    td_off = table_offs[T_TYPEDEF]
-    td_sz = row_sizes[T_TYPEDEF]
-    md_off = table_offs[T_METHODDEF]
-    md_sz = row_sizes[T_METHODDEF]
-    mr_off = table_offs[T_MEMBERREF]
-    mr_sz = row_sizes[T_MEMBERREF]
-    method_list_field_off = 4 + 2 * str_sz + typedef_or_ref_sz + field_idx_sz
-
-    def methods_of(type_idx):
-        row = td_off + type_idx * td_sz
-        first = read_idx(row + method_list_field_off, method_idx_sz)
-        if type_idx + 1 < rows[T_TYPEDEF]:
-            last = read_idx(row + td_sz + method_list_field_off, method_idx_sz)
-        else:
-            last = rows[T_METHODDEF] + 1
-        return first, last
-
-    def type_name(type_idx):
-        return _read_metadata_string(data, strings_off, read_idx(td_off + type_idx * td_sz + 4, str_sz))
-
-    def type_ns(type_idx):
-        return _read_metadata_string(
-            data, strings_off, read_idx(td_off + type_idx * td_sz + 4 + str_sz, str_sz)
-        )
-
-    def method_row_off(rid):
-        return md_off + (rid - 1) * md_sz
-
-    def method_name(rid):
-        return _read_metadata_string(data, strings_off, read_idx(method_row_off(rid) + 8, str_sz))
-
-    def callee_name(tok):
-        tbl = tok >> 24
-        rid = tok & 0xFFFFFF
-        if rid == 0:
-            return None
-        if tbl == T_METHODDEF and rid <= rows[T_METHODDEF]:
-            return method_name(rid)
-        if tbl == T_MEMBERREF and rid <= rows[T_MEMBERREF]:
-            at = mr_off + (rid - 1) * mr_sz
-            return _read_metadata_string(data, strings_off, read_idx(at + memberref_parent_sz, str_sz))
-        return None
-
-    # 대상 메서드 후보 탐색 (알려진 타입 우선, 없으면 Hwp 네임스페이스 전체)
-    known = []
-    scanned = []
-    for type_idx in range(rows[T_TYPEDEF]):
-        if type_ns(type_idx) != HWPX_TARGET_NAMESPACE:
+    sites = []
+    seen_labels = set()
+    for i in range(num_names):
+        if names_off + (i + 1) * 4 > len(data) or ords_off + (i + 1) * 2 > len(data):
+            raise ValueError("PE Export 이름/서수 테이블이 손상되었습니다.")
+        nrva = struct.unpack_from("<I", data, names_off + i * 4)[0]
+        noff = rva_to_offset(nrva, sections)
+        if noff < 0:
             continue
-        tname = type_name(type_idx)
-        first, last = methods_of(type_idx)
-        for rid in range(first, min(last, rows[T_METHODDEF] + 1)):
-            mo = method_row_off(rid)
-            if _read_metadata_string(data, strings_off, read_idx(mo + 8, str_sz)) != HWPX_TARGET_METHOD:
-                continue
-            sig = _read_metadata_blob(data, blob_off, read_idx(mo + 8 + str_sz, blob_sz))
-            if sig != HWPX_TARGET_SIG:
-                continue
-            (known if tname in HWPX_KNOWN_TYPES else scanned).append((rid, f"{HWPX_TARGET_NAMESPACE}.{tname}"))
-            break
+        end = data.find(b"\x00", noff)
+        if end < 0:
+            continue
+        sym_name = data[noff:end].decode("ascii", errors="replace")
+        if sym_name not in name_map:
+            continue
+        label = name_map[sym_name]
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
 
-    candidates = known if known else scanned
-    if len(candidates) == 0:
-        return {"status": "not_found", "checksum_off": checksum_off}
-    if len(candidates) > 1:
-        names = ", ".join(f"{t} (0x06{r:06X})" for r, t in candidates)
-        raise ValueError(f"대상 메서드가 여러 곳에서 발견되어 모호합니다: {names}")
+        ord_idx = struct.unpack_from("<H", data, ords_off + i * 2)[0]
+        if ord_idx >= num_funcs or funcs_off + (ord_idx + 1) * 4 > len(data):
+            raise ValueError(f"Export 함수 서수 인덱스가 범위를 벗어났습니다: {sym_name}")
+        func_rva = struct.unpack_from("<I", data, funcs_off + ord_idx * 4)[0]
+        if exp_rva <= func_rva < exp_rva + exp_sz:
+            raise ValueError(f"포워딩된 export 함수는 직접 패치할 수 없습니다: {sym_name}")
+        func_off = rva_to_offset(func_rva, sections)
+        if func_off < 0 or func_off + len(ENGINE_PATCH_BYTES) > len(data):
+            raise ValueError(f"Export 함수 파일 오프셋이 유효하지 않습니다: {sym_name}")
 
-    target_rid, target_type = candidates[0]
-    target_rva = struct.unpack_from("<I", data, method_row_off(target_rid))[0]
-    if target_rva == 0:
-        raise ValueError("대상 메서드 RVA가 0입니다.")
-    body_off = rva_to_offset(target_rva, sections)
-    if body_off < 0 or body_off + 3 > len(data):
-        raise ValueError("대상 메서드 본문 오프셋이 유효하지 않습니다.")
+        cur_bytes = bytes(data[func_off : func_off + len(ENGINE_PATCH_BYTES)])
+        is_patched = cur_bytes == ENGINE_PATCH_BYTES
+        if not is_patched and cur_bytes[0] in (0x00, 0xCC):
+            raise ValueError(
+                f"예상치 못한 함수 시작 바이트입니다 ({label}: {_fmt_bytes(cur_bytes)})."
+            )
 
-    # 중요: 패치 후에는 원본 IL 호출이 사라지므로 시맨틱 검사 전에 이미 패치되었는지 먼저 확인합니다.
-    if bytes(data[body_off : body_off + len(HWPX_PATCH_BYTES)]) == HWPX_PATCH_BYTES:
-        return {
-            "status": "already_patched",
-            "checksum_off": checksum_off,
-            "token": 0x06000000 | target_rid,
-            "type_name": target_type,
-            "rva": target_rva,
-            "body_off": body_off,
-            "other_callers": [],
-        }
-
-    total_size, code_start, code_size = _extract_method_body_range(data, body_off)
-    if total_size < len(HWPX_PATCH_BYTES):
-        raise ValueError(f"대상 메서드 본문 크기({total_size}B)가 패치 크기({len(HWPX_PATCH_BYTES)}B)보다 작습니다.")
-
-    calls = []
-    il_end = code_start + code_size
-    for i in range(code_start, il_end - 4):
-        if data[i] in (0x28, 0x6F, 0x73):  # call / callvirt / newobj
-            tok = struct.unpack_from("<I", data, i + 1)[0]
-            cname = callee_name(tok)
-            if cname and cname not in calls:
-                calls.append(cname)
-
-    if not _matches_hwpx_semantics(calls):
-        raise ValueError(
-            f"대상 메서드의 IL 호출 구조가 예상과 다릅니다 (calls={calls}). "
-            "안전을 위해 패치를 중단합니다."
+        sites.append(
+            {
+                "label": label,
+                "name": sym_name,
+                "rva": func_rva,
+                "off": func_off,
+                "orig_bytes": cur_bytes,
+                "patched": is_patched,
+            }
         )
 
-    # 참고 경고: 대상 메서드 외에 GetUniqueHwpxPath를 참조하는 다른 메서드가 있는지 확인
-    unique_tokens = set()
-    for rid in range(1, rows[T_METHODDEF] + 1):
-        if method_name(rid) == HWPX_UNIQUE_PATH_METHOD:
-            unique_tokens.add(struct.pack("<I", 0x06000000 | rid))
-    for rid in range(1, rows[T_MEMBERREF] + 1):
-        at = mr_off + (rid - 1) * mr_sz
-        if _read_metadata_string(data, strings_off, read_idx(at + memberref_parent_sz, str_sz)) == HWPX_UNIQUE_PATH_METHOD:
-            unique_tokens.add(struct.pack("<I", 0x0A000000 | rid))
+    if not sites:
+        return {"status": "not_found", "checksum_off": checksum_off, "sites": []}
 
-    other_callers = []
-    if unique_tokens:
-        # TypeDef -> 메서드 소속 매핑
-        owner_map = {}
-        for type_idx in range(rows[T_TYPEDEF]):
-            first, last = methods_of(type_idx)
-            ns = type_ns(type_idx)
-            full_t = f"{ns}.{type_name(type_idx)}" if ns else type_name(type_idx)
-            for rid in range(first, min(last, rows[T_METHODDEF] + 1)):
-                owner_map[rid] = full_t
-
-        for rid in range(1, rows[T_METHODDEF] + 1):
-            if rid == target_rid:
-                continue
-            rva = struct.unpack_from("<I", data, method_row_off(rid))[0]
-            if not rva:
-                continue
-            bo = rva_to_offset(rva, sections)
-            if bo < 0 or bo >= len(data):
-                continue
-            try:
-                _, cs, cl = _extract_method_body_range(data, bo)
-            except ValueError:
-                continue
-            body_bytes = data[cs : cs + cl]
-            for tb in unique_tokens:
-                if tb in body_bytes:
-                    other_callers.append(f"{owner_map.get(rid, '?')}::{method_name(rid)}")
-                    break
-
-    return {
-        "status": "ready",
-        "checksum_off": checksum_off,
-        "token": 0x06000000 | target_rid,
-        "type_name": target_type,
-        "rva": target_rva,
-        "body_off": body_off,
-        "other_callers": other_callers,
-    }
+    status = "already_patched" if all(s["patched"] for s in sites) else "ready"
+    return {"status": status, "checksum_off": checksum_off, "sites": sites}
 
 
-def patch_hwpx_file(path: str, out_path: str = None, make_backup: bool = True) -> str:
+def patch_hwpx_engine_file(path: str, out_path: str = None, make_backup: bool = True) -> str:
     """
-    Hwp.exe에 HWP -> HWPX 강제 저장 해제 패치를 적용합니다.
+    HncOfficeEngine*.dll의 IsGovernmentProduct / IsEducationProduct 함수를
+    항상 0(FALSE) 반환(`33 C0 C3`)하도록 패치합니다.
     반환 상태: "patched" | "already_patched" | "skipped" | "error"
     """
     if not os.path.isfile(path):
@@ -589,25 +358,19 @@ def patch_hwpx_file(path: str, out_path: str = None, make_backup: bool = True) -
     with open(path, "rb") as f:
         data = bytearray(f.read())
 
-    info = find_hwpx_patch_site(bytes(data))
+    info = find_engine_export_sites(bytes(data))
     status = info["status"]
-    if status in ("native", "not_found"):
-        print(f"  [건너뜀] 강제 HWPX 전환 코드가 없는 빌드입니다: {os.path.basename(path)} ({status})")
+    sites = info["sites"]
+    fname = os.path.basename(path)
+
+    if status == "not_found":
+        print(f"  [건너뜀] 강제 HWPX 전환 에디션 판정 함수가 없는 빌드입니다: {fname}")
         return "skipped"
 
-    target_desc = f"{info['type_name']}::{HWPX_TARGET_METHOD}"
     if status == "already_patched":
-        print(
-            f"  [완료됨] 이미 패치되어 있습니다: {os.path.basename(path)} "
-            f"({target_desc}, token=0x{info['token']:08X}, offset=0x{info['body_off']:X}, rva=0x{info['rva']:X})"
-        )
+        details = ", ".join(f"{s['label']}(offset=0x{s['off']:X}, rva=0x{s['rva']:X})" for s in sites)
+        print(f"  [완료됨] 이미 패치되어 있습니다: {fname} [{details}]")
         return "already_patched"
-
-    if info.get("other_callers"):
-        print(
-            f"  [경고] {HWPX_UNIQUE_PATH_METHOD}를 참조하는 다른 메서드가 감지되었습니다: "
-            + ", ".join(info["other_callers"])
-        )
 
     dest = out_path or path
     if out_path is None and make_backup:
@@ -616,15 +379,16 @@ def patch_hwpx_file(path: str, out_path: str = None, make_backup: bool = True) -
             shutil.copy2(path, bak)
             print(f"  [백업] 원본 저장 -> {bak}")
 
-    body_off = info["body_off"]
-    orig_hex = data[body_off : body_off + len(HWPX_PATCH_BYTES)].hex().upper()
-    orig_hex = " ".join(orig_hex[i : i + 2] for i in range(0, len(orig_hex), 2))
-    patch_hex = " ".join(f"{b:02X}" for b in HWPX_PATCH_BYTES)
+    patch_hex = _fmt_bytes(ENGINE_PATCH_BYTES)
+    changes = []
+    for s in sites:
+        if s["patched"]:
+            changes.append(f"{s['label']}(이미 패치됨, offset=0x{s['off']:X}, rva=0x{s['rva']:X})")
+            continue
+        orig_hex = _fmt_bytes(s["orig_bytes"])
+        data[s["off"] : s["off"] + len(ENGINE_PATCH_BYTES)] = ENGINE_PATCH_BYTES
+        changes.append(f"{s['label']}(offset=0x{s['off']:X}, rva=0x{s['rva']:X}: {orig_hex} -> {patch_hex})")
 
-    # 3바이트 Tiny IL 패치: return false (0A 16 2A)
-    data[body_off : body_off + len(HWPX_PATCH_BYTES)] = HWPX_PATCH_BYTES
-
-    # PE CheckSum 재계산 및 갱신
     checksum_off = info["checksum_off"]
     new_csum = calc_pe_checksum(bytes(data), checksum_off)
     struct.pack_into("<I", data, checksum_off, new_csum)
@@ -633,11 +397,9 @@ def patch_hwpx_file(path: str, out_path: str = None, make_backup: bool = True) -
     with open(dest, "wb") as f:
         f.write(data)
 
-    print(
-        f"  [패치 성공] {os.path.basename(dest)} "
-        f"({target_desc}, token=0x{info['token']:08X}, offset=0x{body_off:X}, rva=0x{info['rva']:X}: "
-        f"{orig_hex} -> {patch_hex}, CheckSum=0x{new_csum:08X})"
-    )
+    print(f"  [패치 성공] {os.path.basename(dest)} (CheckSum=0x{new_csum:08X})")
+    for c in changes:
+        print(f"    - {c}")
     return "patched"
 
 
@@ -704,7 +466,7 @@ def main():
     mode_group.add_argument(
         "--hwp-save-only",
         action="store_true",
-        help="HWP 강제 HWPX 전환 해제 패치(Hwp.exe)만 적용/복구합니다",
+        help="HWP 강제 HWPX 전환 해제 패치(HncOfficeEngine.dll)만 적용/복구합니다",
     )
     args = parser.parse_args()
 
@@ -759,8 +521,8 @@ def main():
                     error_count += 1
 
         if do_hwp_save:
-            src = os.path.join(bin_dir, HWP_SAVE_TARGET_FILE)
-            if os.path.isfile(src):
+            for src in discover_engine_files(bin_dir):
+                fname = os.path.basename(src)
                 try:
                     if args.restore:
                         if restore_file(src):
@@ -768,8 +530,8 @@ def main():
                         else:
                             print(f"  [건너뜀] 백업 파일 없음: {src}.bak")
                     else:
-                        dst = os.path.join(args.out_dir, HWP_SAVE_TARGET_FILE) if args.out_dir else None
-                        result = patch_hwpx_file(src, out_path=dst)
+                        dst = os.path.join(args.out_dir, fname) if args.out_dir else None
+                        result = patch_hwpx_engine_file(src, out_path=dst)
                         if result in ("patched", "already_patched"):
                             ok_count += 1
                         elif result == "error":
@@ -781,7 +543,7 @@ def main():
                     )
                     error_count += 1
                 except Exception as e:
-                    print(f"  [오류] {HWP_SAVE_TARGET_FILE}: {e}")
+                    print(f"  [오류] {fname}: {e}")
                     error_count += 1
 
     print("\n" + "-" * 72)
