@@ -1,0 +1,14 @@
+# 저작권이 있는 한컴 바이너리 및 백업 파일은 업로드 금지
+*.exe
+*.dll
+*.ocx
+*.bak
+*.hwp
+*.hwpx
+*.pdf
+
+# Python / OS 잡파일
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
